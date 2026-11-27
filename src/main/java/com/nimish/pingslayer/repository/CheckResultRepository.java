@@ -53,4 +53,24 @@ public interface CheckResultRepository extends JpaRepository<CheckResult, Long> 
       @Param("startTime") Instant startTime
   );
 
+  @Query(value = """
+    SELECT
+        time_bucket(CAST(:bucket AS interval), checked_at) AS bucket_time,
+        COUNT(*) AS total_checks,
+        COUNT(*) FILTER (WHERE success = true) AS successful_checks,
+        COUNT(*) FILTER (WHERE success = false) AS failed_checks,
+        AVG(response_time_ms) AS average_response_time,
+        MIN(response_time_ms) AS min_response_time,
+        MAX(response_time_ms) AS max_response_time
+    FROM check_result
+    WHERE endpoint_id = :endpointId
+      AND checked_at >= :startTime
+    GROUP BY bucket_time
+    ORDER BY bucket_time ASC
+    """, nativeQuery = true)
+  List<Object[]> getTimeSeriesHistory(
+      @Param("endpointId") Long endpointId,
+      @Param("startTime") Instant startTime,
+      @Param("bucket") String bucket
+  );
 }
