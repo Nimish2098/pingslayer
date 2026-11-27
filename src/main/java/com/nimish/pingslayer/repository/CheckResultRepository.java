@@ -31,4 +31,26 @@ public interface CheckResultRepository extends JpaRepository<CheckResult, Long> 
       @Param("endpointId") Long endpointId,
       @Param("startTime") Instant startTime
   );
+
+
+  public interface AvailabilityProjection {
+    Long getTotalChecks();
+    Long getSuccessfulChecks();
+    Long getFailedChecks();
+  }
+
+  @Query(value = """
+    SELECT
+        COUNT(*) AS totalChecks,
+        COUNT(*) FILTER (WHERE success = true) AS successfulChecks,
+        COUNT(*) FILTER (WHERE success = false) AS failedChecks
+    FROM check_result
+    WHERE endpoint_id = :endpointId
+      AND checked_at >= :startTime
+    """, nativeQuery = true)
+  AvailabilityProjection getAvailabilityAnalytics(
+      @Param("endpointId") Long endpointId,
+      @Param("startTime") Instant startTime
+  );
+
 }
