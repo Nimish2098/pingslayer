@@ -21,42 +21,86 @@ import java.util.concurrent.Executors;
 @RequiredArgsConstructor
 @Slf4j
 public class PollingService {
+
   private static final int MAX_CONCURRENCY = 200;
 
+  private final IncidentService incidentService;
   private final EndpointRepository endpoints;
   private final CheckResultRepository checkResultRepository;
   private final HealthCheckService checker;
 
   private final Scheduler virtualScheduler =
-      Schedulers.fromExecutorService(Executors.newVirtualThreadPerTaskExecutor());
+      Schedulers.fromExecutorService(
+          Executors.newVirtualThreadPerTaskExecutor()
+      );
 
-  /** Polls every active endpoint whose interval has elapsed. Returns how many were polled. */
+  /**
+   * Polls every active endpoint whose interval has elapsed.
+   * Returns how many endpoints were due for polling.
+   */
   public int pollDueEndpoints() {
+
     Instant now = Instant.now();
-    List<MonitoredEndpoint> due = endpoints.findByActiveTrue().stream()
+
+    List<MonitoredEndpoint> due = endpoints.findByActiveTrue()
+                                           .stream()
                                            .filter(e -> e.getLastCheckedAt() == null
-                                                        || !e.getLastCheckedAt().plusSeconds(e.getIntervalSeconds()).isAfter(now))
+                                                        || !e.getLastCheckedAt()
+                                                             .plusSeconds(e.getIntervalSeconds())
+                                                             .isAfter(now))
                                            .toList();
 
     Flux.fromIterable(due)
         .flatMap(this::pollOne, MAX_CONCURRENCY)
         .blockLast();
+
     return due.size();
   }
 
   Mono<CheckResult> pollOne(MonitoredEndpoint ep) {
+
     return checker.check(ep)
-                  .publishOn(virtualScheduler)             // persistence on a virtual thread
+                  .publishOn(virtualScheduler)
                   .doOnNext(h -> {
+
+                    // 1. Persist health check
                     checkResultRepository.save(h);
-                    EndpointStatus status = h.isSuccess() ? EndpointStatus.UP : EndpointStatus.DOWN;
-                    endpoints.updateStatus(ep.getId(), status, h.getCheckedAt());
+
+                    // 2. Update endpoint status
+                    EndpointStatus status = h.isSuccess()
+                                            ? EndpointStatus.UP
+                                            : EndpointStatus.DOWN;
+
+                    endpoints.updateStatus(
+                        ep.getId(),
+                        status,
+                        h.getCheckedAt()
+                    );
+
+                    // 3. Process incident lifecycle
+                    incidentService.processCheck(
+                        ep.getId(),
+                        h.isSuccess(),
+                        h.getError()
+                    );
+
+                    // 4. Log failures
                     if (!h.isSuccess()) {
-                      log.warn("DOWN {} ({}): {}", ep.getName(), h.getStatusCode(), h.getError());
+                      log.warn(
+                          "DOWN {} ({}): {}",
+                          ep.getName(),
+                          h.getStatusCode(),
+                          h.getError()
+                      );
                     }
                   })
-                  .onErrorResume(e -> {                    // a DB hiccup must not kill the whole batch
-                    log.error("Failed to persist check for {}", ep.getId(), e);
+                  .onErrorResume(e -> {
+                    log.error(
+                        "Failed to process check for endpoint {}",
+                        ep.getId(),
+                        e
+                    );
+
                     return Mono.empty();
                   });
   }
