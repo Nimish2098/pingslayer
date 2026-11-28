@@ -1,9 +1,11 @@
 package com.nimish.pingslayer.service;
 
 
+import com.nimish.pingslayer.model.MonitoredEndpoint;
 import com.nimish.pingslayer.model.dto.IncidentResponse;
 import com.nimish.pingslayer.model.Incident;
 import com.nimish.pingslayer.model.IncidentStatus;
+import com.nimish.pingslayer.repository.EndpointRepository;
 import com.nimish.pingslayer.repository.IncidentRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -20,6 +22,8 @@ import java.util.List;
 public class IncidentService {
 
   private final IncidentRepository incidentRepository;
+  private final EmailNotificationService emailNotificationService;
+  private final EndpointRepository endpointRepository;
 
   /**
    * Processes the result of a health check.
@@ -65,7 +69,9 @@ public class IncidentService {
       incident.setStartedAt(Instant.now());
       incident.setCause(normalizeCause(error));
 
-      incidentRepository.save(incident);
+      Incident savedIncident = incidentRepository.save(incident);
+
+      notifyIncidentOpened(savedIncident);
 
       return;
     }
@@ -88,7 +94,9 @@ public class IncidentService {
           Math.max(durationSeconds, 0)
       );
 
-      incidentRepository.save(incident);
+      Incident savedIncident = incidentRepository.save(incident);
+
+      notifyIncidentResolved(savedIncident);
     }
   }
 
@@ -173,5 +181,102 @@ public class IncidentService {
     }
 
     return error;
+  }
+
+  private void notifyIncidentOpened(Incident incident) {
+
+    MonitoredEndpoint endpoint = endpointRepository
+        .findById(incident.getEndpointId())
+        .orElse(null);
+
+    if (endpoint == null) {
+      return;
+    }
+
+    String subject = "[PingSlayer] INCIDENT DETECTED - "
+                     + endpoint.getName();
+
+    String body = """
+            PINGSLAYER - INCIDENT DETECTED
+
+            An endpoint has become unavailable.
+
+            Endpoint: %s
+            URL: %s
+            Status: DOWN
+            Cause: %s
+            Started At: %s
+
+            PingSlayer monitoring system.
+            """.formatted(
+        endpoint.getName(),
+        endpoint.getUrl(),
+        incident.getCause(),
+        incident.getStartedAt()
+    );
+
+    emailNotificationService.sendEmail(subject, body);
+  }
+  private void notifyIncidentResolved(Incident incident) {
+
+    MonitoredEndpoint endpoint = endpointRepository
+        .findById(incident.getEndpointId())
+        .orElse(null);
+
+    if (endpoint == null) {
+      return;
+    }
+
+    String subject = "[PingSlayer] INCIDENT RESOLVED - "
+                     + endpoint.getName();
+
+    String body = """
+            PINGSLAYER - INCIDENT RESOLVED
+
+            Your monitored endpoint has recovered.
+
+            Endpoint: %s
+            URL: %s
+            Status: UP
+            Started At: %s
+            Resolved At: %s
+            Outage Duration: %s
+
+            The endpoint is responding again.
+
+            PingSlayer monitoring system.
+            """.formatted(
+        endpoint.getName(),
+        endpoint.getUrl(),
+        incident.getStartedAt(),
+        incident.getResolvedAt(),
+        formatDuration(incident.getDurationSeconds())
+    );
+
+    emailNotificationService.sendEmail(subject, body);
+  }
+
+  private String formatDuration(Long seconds) {
+
+    if (seconds == null || seconds < 0) {
+      return "Unknown";
+    }
+
+    long hours = seconds / 3600;
+    long minutes = (seconds % 3600) / 60;
+    long remainingSeconds = seconds % 60;
+
+    if (hours > 0) {
+      return "%d hours %d minutes".formatted(hours, minutes);
+    }
+
+    if (minutes > 0) {
+      return "%d minutes %d seconds".formatted(
+          minutes,
+          remainingSeconds
+      );
+    }
+
+    return "%d seconds".formatted(remainingSeconds);
   }
 }
