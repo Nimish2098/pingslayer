@@ -1,13 +1,17 @@
-package com.nimish.pingslayer.service;
 
+package com.nimish.pingslayer.service;
 
 import com.nimish.pingslayer.model.MonitoredEndpoint;
 import com.nimish.pingslayer.model.dto.IncidentResponse;
 import com.nimish.pingslayer.model.Incident;
 import com.nimish.pingslayer.model.IncidentStatus;
+import com.nimish.pingslayer.notification.model.NotificationEventType;
+import com.nimish.pingslayer.notification.service.NotificationQueueService;
 import com.nimish.pingslayer.repository.EndpointRepository;
 import com.nimish.pingslayer.repository.IncidentRepository;
+
 import lombok.RequiredArgsConstructor;
+
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.http.HttpStatus;
@@ -22,15 +26,15 @@ import java.util.List;
 public class IncidentService {
 
   private final IncidentRepository incidentRepository;
-  private final EmailNotificationService emailNotificationService;
   private final EndpointRepository endpointRepository;
+  private final NotificationQueueService notificationQueueService;
 
   /**
    * Processes the result of a health check.
    *
    * Failure:
    * - Opens an incident if none exists.
-   * - Updates the cause if one is already open.
+   * - Updates the cause if an incident is already open.
    *
    * Success:
    * - Resolves an existing open incident.
@@ -51,6 +55,8 @@ public class IncidentService {
 
     if (!success) {
 
+      // An incident already exists.
+      // Update the cause, but do NOT create another notification.
       if (existingIncident.isPresent()) {
 
         Incident incident = existingIncident.get();
@@ -62,6 +68,7 @@ public class IncidentService {
         return;
       }
 
+      // Create a new incident.
       Incident incident = new Incident();
 
       incident.setEndpointId(endpointId);
@@ -69,13 +76,16 @@ public class IncidentService {
       incident.setStartedAt(Instant.now());
       incident.setCause(normalizeCause(error));
 
-      Incident savedIncident = incidentRepository.save(incident);
+      Incident savedIncident =
+          incidentRepository.save(incident);
 
-      notifyIncidentOpened(savedIncident);
+      // Queue notification only for a newly opened incident.
+      queueIncidentOpened(savedIncident);
 
       return;
     }
 
+    // Successful check: resolve an existing incident.
     if (existingIncident.isPresent()) {
 
       Incident incident = existingIncident.get();
@@ -94,19 +104,22 @@ public class IncidentService {
           Math.max(durationSeconds, 0)
       );
 
-      Incident savedIncident = incidentRepository.save(incident);
+      Incident savedIncident =
+          incidentRepository.save(incident);
 
-      notifyIncidentResolved(savedIncident);
+      // Queue notification only when the incident is resolved.
+      queueIncidentResolved(savedIncident);
     }
   }
 
   @Transactional(readOnly = true)
   public List<IncidentResponse> getAllIncidents() {
 
-    return incidentRepository.findAllByOrderByStartedAtDesc()
-                             .stream()
-                             .map(this::mapToResponse)
-                             .toList();
+    return incidentRepository
+        .findAllByOrderByStartedAtDesc()
+        .stream()
+        .map(this::mapToResponse)
+        .toList();
   }
 
   @Transactional(readOnly = true)
@@ -124,11 +137,12 @@ public class IncidentService {
   @Transactional(readOnly = true)
   public IncidentResponse getIncident(Long incidentId) {
 
-    Incident incident = incidentRepository.findById(incidentId)
-                                          .orElseThrow(() -> new ResponseStatusException(
-                                              HttpStatus.NOT_FOUND,
-                                              "Incident not found"
-                                          ));
+    Incident incident = incidentRepository
+        .findById(incidentId)
+        .orElseThrow(() -> new ResponseStatusException(
+            HttpStatus.NOT_FOUND,
+            "Incident not found"
+        ));
 
     return mapToResponse(incident);
   }
@@ -183,15 +197,14 @@ public class IncidentService {
     return error;
   }
 
-  private void notifyIncidentOpened(Incident incident) {
+  /**
+   * Creates a durable notification for a newly opened incident.
+   */
+  private void queueIncidentOpened(Incident incident) {
 
-    MonitoredEndpoint endpoint = endpointRepository
-        .findById(incident.getEndpointId())
-        .orElse(null);
-
-    if (endpoint == null) {
-      return;
-    }
+    MonitoredEndpoint endpoint = getEndpoint(
+        incident.getEndpointId()
+    );
 
     String subject = "[PingSlayer] INCIDENT DETECTED - "
                      + endpoint.getName();
@@ -215,17 +228,23 @@ public class IncidentService {
         incident.getStartedAt()
     );
 
-    emailNotificationService.sendEmail(subject, body);
+    notificationQueueService.queueNotification(
+        incident.getId(),
+        incident.getEndpointId(),
+        NotificationEventType.INCIDENT_OPENED,
+        subject,
+        body
+    );
   }
-  private void notifyIncidentResolved(Incident incident) {
 
-    MonitoredEndpoint endpoint = endpointRepository
-        .findById(incident.getEndpointId())
-        .orElse(null);
+  /**
+   * Creates a durable notification for a resolved incident.
+   */
+  private void queueIncidentResolved(Incident incident) {
 
-    if (endpoint == null) {
-      return;
-    }
+    MonitoredEndpoint endpoint = getEndpoint(
+        incident.getEndpointId()
+    );
 
     String subject = "[PingSlayer] INCIDENT RESOLVED - "
                      + endpoint.getName();
@@ -253,7 +272,23 @@ public class IncidentService {
         formatDuration(incident.getDurationSeconds())
     );
 
-    emailNotificationService.sendEmail(subject, body);
+    notificationQueueService.queueNotification(
+        incident.getId(),
+        incident.getEndpointId(),
+        NotificationEventType.INCIDENT_RESOLVED,
+        subject,
+        body
+    );
+  }
+
+  private MonitoredEndpoint getEndpoint(Long endpointId) {
+
+    return endpointRepository
+        .findById(endpointId)
+        .orElseThrow(() -> new ResponseStatusException(
+            HttpStatus.NOT_FOUND,
+            "Endpoint not found"
+        ));
   }
 
   private String formatDuration(Long seconds) {
@@ -267,7 +302,10 @@ public class IncidentService {
     long remainingSeconds = seconds % 60;
 
     if (hours > 0) {
-      return "%d hours %d minutes".formatted(hours, minutes);
+      return "%d hours %d minutes".formatted(
+          hours,
+          minutes
+      );
     }
 
     if (minutes > 0) {
