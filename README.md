@@ -3,7 +3,8 @@
 Pingslayer is a lightweight uptime monitoring and health-check service built with
 **Spring Boot 3.3**, **Java 21**, and **Spring WebClient**. It schedules endpoint
 checks, records HTTP results, and exposes REST APIs for endpoint management,
-availability reporting, analytics, and time-series history.
+availability reporting, analytics, time-series history, incident tracking, and
+email notification delivery.
 
 ## Tech Stack
 
@@ -15,6 +16,8 @@ availability reporting, analytics, and time-series history.
   - Spring Scheduling
   - Spring Validation
   - Spring Boot Actuator
+  - Springdoc OpenAPI / Swagger UI
+  - Spring Mail (SMTP)
 - TimescaleDB (PostgreSQL 16)
 - Flyway
 - JUnit 5, MockMvc, MockWebServer, and Reactor Test
@@ -27,6 +30,13 @@ availability reporting, analytics, and time-series history.
 - Store status codes, response times, success state, errors, and timestamps.
 - Calculate uptime, downtime, response-time analytics, and P95 latency.
 - Return time-bucketed history for dashboards and charts.
+- Automatically open incidents when checks fail and resolve them when checks
+  recover; only one open incident is allowed per endpoint.
+- Queue incident-opened and incident-resolved email alerts in a durable
+  notification outbox.
+- Process notifications asynchronously with retry scheduling, exponential
+  backoff, and manual retry support.
+- Browse and try API operations through generated OpenAPI / Swagger UI docs.
 
 ## API Endpoints
 
@@ -42,6 +52,16 @@ Spring Boot Actuator endpoints under `/actuator`.
 | `GET` | `/api/endpoints/{id}/availability` | Get availability statistics for a period |
 | `GET` | `/api/endpoints/{id}/analytics` | Get response-time and success/failure analytics |
 | `GET` | `/api/endpoints/{id}/history` | Get bucketed time-series history |
+| `GET` | `/api/endpoints/{id}/incidents` | List incidents for an endpoint |
+| `GET` | `/api/incidents` | List all incidents |
+| `GET` | `/api/incidents/open` | List currently open incidents |
+| `GET` | `/api/incidents/{id}` | Get an incident by ID |
+| `GET` | `/api/incidents/{incidentId}/notifications` | List notifications for an incident |
+| `GET` | `/api/notifications` | List notifications; optionally filter by status |
+| `GET` | `/api/notifications/{id}` | Get a notification by ID |
+| `POST` | `/api/notifications/{id}/retry` | Manually retry a notification |
+| `GET` | `/v3/api-docs` | Get the generated OpenAPI JSON specification |
+| `GET` | `/swagger-ui/index.html` | Open the interactive Swagger UI |
 | `GET` | `/actuator/health` | Check application health |
 
 ### Create Endpoint
@@ -99,33 +119,60 @@ GET /api/endpoints/1/history?period=24h&bucket=5m
 An unsupported period or bucket combination returns HTTP `400`. A missing endpoint
 returns HTTP `404`.
 
+### Incidents and Notifications
+
+An incident is opened when an endpoint check fails and resolved after a successful
+check. Repeated failures update the existing open incident rather than creating
+duplicates. Incident responses include the endpoint ID, status, start and
+resolution timestamps, duration, and cause. An open incident's duration is
+calculated when returned.
+
+Notification list responses include the incident and endpoint IDs, event type,
+recipient, subject, delivery status, attempt count, timestamps, and last error.
+The optional `status` filter accepts `PENDING`, `PROCESSING`, `SENT`, or `FAILED`:
+
+```text
+GET /api/notifications?status=FAILED
+```
+
+Email notifications are queued for incident-opened and incident-resolved events.
+The notification scheduler claims and processes pending items in batches; failed
+deliveries are retried with exponential backoff, up to six automatic attempts.
+The manual retry endpoint requeues a notification and resets its attempt count.
+
 ## Common Architecture
 
 ```text
-                                  PollingScheduler
-                                  fixed delay: 5 seconds
-                                           |
-                                           v
-                              PollingService polls due endpoints
-                                           |
-                                           v
-                              HealthCheckService -> target URL
-                                  WebClient HTTP check
-                                           |
-                                           v
-                               CheckResult + endpoint status
-                                           |
-                                           v
-                         TimescaleDB hypertable: check_result
-                                           ^
-                                           |
-                             Spring Data JPA repositories
-                                           ^
-                                           |
-                              REST controllers / DTO services
-                                           ^
-                                           |
-                           Frontend / API client / dashboard
+ Monitoring flow
+ ===============
+ PollingScheduler (every 5 seconds)
+        |
+        v
+ PollingService -> HealthCheckService -> monitored endpoint
+        |              WebClient
+        v
+ CheckResult + endpoint status
+        |
+        v
+ IncidentService -> incident lifecycle -> notification outbox
+        |                                      |
+        |                                      v
+        |                             NotificationScheduler
+        |                                      |
+        |                                      v
+        |                                  SMTP email
+        v
+ TimescaleDB / PostgreSQL
+   - monitored_endpoint
+   - check_result (TimescaleDB hypertable)
+   - incident
+   - notification
+        ^
+        |
+ REST controllers -> services -> Spring Data JPA repositories
+        ^
+        |
+ Frontend / API client / dashboard
 ```
 
 ### Runtime Flow
@@ -134,21 +181,28 @@ returns HTTP `404`.
 2. `PollingService` loads active endpoints and filters them by their individual
    polling interval.
 3. Each due endpoint is checked through a non-blocking `WebClient` request.
-4. The result is persisted as a `check_result` and the endpoint status is updated
-   to `UP`, `DOWN`, or remains `UNKNOWN`.
-5. The REST API reads endpoint and history data and exposes analytics as DTOs.
-6. Flyway creates the schema and TimescaleDB hypertable at application startup.
+4. The result is persisted as a `check_result`, the endpoint status is updated,
+   and incident lifecycle logic opens or resolves an incident as appropriate.
+5. Incident events create durable notification records. A separate scheduler
+   sends queued emails and retries failures.
+6. REST controllers read endpoint, incident, notification, and history data and
+   expose analytics as DTOs.
+7. Flyway creates the schema, including the TimescaleDB hypertable, incident table,
+   and notification outbox.
 
 ### Data Model
 
 - `monitored_endpoint` stores the endpoint configuration and current status.
 - `check_result` is a TimescaleDB hypertable storing check outcomes and metrics.
+- `incident` tracks endpoint outages and their resolution.
+- `notification` stores durable email delivery state and retry history.
 - `health_log` is defined by the schema for additional health-event storage.
 
 The scheduler, service, repository, and controller layers keep polling, business
 rules, persistence, and HTTP concerns separate. The virtual-thread scheduler
 allows many independent HTTP checks to run concurrently without a separate
-thread pool for each target.
+thread pool for each target. Notification records are persisted before delivery
+so pending work and failures remain inspectable across application restarts.
 
 ## Recommended Frontend
 
@@ -204,6 +258,21 @@ The database is exposed on host port `5433`.
 ```
 
 Flyway applies the database migrations on startup.
+
+### Email Alert Configuration
+
+Email alerts use Gmail SMTP by default. Set these environment variables to enable
+delivery:
+
+| Variable | Purpose |
+| --- | --- |
+| `MAIL_USERNAME` | SMTP account username |
+| `MAIL_PASSWORD` | SMTP account password or app password |
+| `ALERT_RECIPIENT` | Destination email address for incident alerts |
+
+If `ALERT_RECIPIENT` is not set, incident notification records are not queued.
+Keep SMTP credentials in environment variables; do not commit them to the
+repository.
 
 ### Local Database Defaults
 
