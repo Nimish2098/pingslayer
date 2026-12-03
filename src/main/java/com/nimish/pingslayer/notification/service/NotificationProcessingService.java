@@ -37,6 +37,7 @@ public class NotificationProcessingService {
     }
 
     notification.incrementAttempts();
+    repository.save(notification);
 
     try {
       deliveryService.send(notification);
