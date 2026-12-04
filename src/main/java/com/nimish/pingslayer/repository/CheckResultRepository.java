@@ -14,24 +14,23 @@ public interface CheckResultRepository extends JpaRepository<CheckResult, Long> 
   List<CheckResult> findTop50ByEndpointIdOrderByCheckedAtDesc(Long endpointId);
 
   @Query(value = """
-        SELECT
-            COUNT(*) AS total_checks,
-            COUNT(*) FILTER (WHERE success = true) AS successful_checks,
-            COUNT(*) FILTER (WHERE success = false) AS failed_checks,
-            AVG(response_time_ms) AS average_response_time,
-            MIN(response_time_ms) AS min_response_time,
-            MAX(response_time_ms) AS max_response_time,
-            percentile_cont(0.95) WITHIN GROUP (ORDER BY response_time_ms)
-                AS p95_response_time
-        FROM check_result
-        WHERE endpoint_id = :endpointId
-          AND checked_at >= :startTime
-        """, nativeQuery = true)
-  Object[] getResponseTimeAnalytics(
+      SELECT
+          COUNT(*) AS totalChecks,
+          COUNT(*) FILTER (WHERE success = true) AS successfulChecks,
+          COUNT(*) FILTER (WHERE success = false) AS failedChecks,
+          AVG(response_time_ms) AS averageResponseTime,
+          MIN(response_time_ms) AS minResponseTime,
+          MAX(response_time_ms) AS maxResponseTime,
+          percentile_cont(0.95) WITHIN GROUP (ORDER BY response_time_ms)
+              AS p95ResponseTime
+      FROM check_result
+      WHERE endpoint_id = :endpointId
+        AND checked_at >= :startTime
+      """, nativeQuery = true)
+  ResponseTimeAnalyticsProjection getResponseTimeAnalytics(
       @Param("endpointId") Long endpointId,
       @Param("startTime") Instant startTime
   );
-
 
   public interface AvailabilityProjection {
     Long getTotalChecks();

@@ -4,6 +4,7 @@ package com.nimish.pingslayer.service;
 import com.nimish.pingslayer.model.dto.AnalyticsResponse;
 import com.nimish.pingslayer.repository.CheckResultRepository;
 import com.nimish.pingslayer.repository.EndpointRepository;
+import com.nimish.pingslayer.repository.ResponseTimeAnalyticsProjection;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -44,22 +45,21 @@ public class AnalyticsService {
     Instant startTime = Instant.now().minus(duration);
 
     // 4. Execute analytics query
-    Object[] row = checkResultRepository.getResponseTimeAnalytics(
+    ResponseTimeAnalyticsProjection stats = checkResultRepository.getResponseTimeAnalytics(
         endpointId,
         startTime
     );
 
-    // 5. Convert database results into API response
     return new AnalyticsResponse(
         endpointId,
         period,
-        ((Number) row[0]).longValue(),
-        ((Number) row[1]).longValue(),
-        ((Number) row[2]).longValue(),
-        toDouble(row[3]),
-        toLong(row[4]),
-        toLong(row[5]),
-        toDouble(row[6])
+        stats != null && stats.getTotalChecks() != null ? stats.getTotalChecks() : 0L,
+        stats != null && stats.getSuccessfulChecks() != null ? stats.getSuccessfulChecks() : 0L,
+        stats != null && stats.getFailedChecks() != null ? stats.getFailedChecks() : 0L,
+        stats != null ? stats.getAverageResponseTime() : null,
+        stats != null ? stats.getMinResponseTime() : null,
+        stats != null ? stats.getMaxResponseTime() : null,
+        stats != null ? stats.getP95ResponseTime() : null
     );
   }
 
